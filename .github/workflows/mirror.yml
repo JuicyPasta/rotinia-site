@@ -1,0 +1,78 @@
+name: mirror
+
+# Rotinia's pages are written in JuicyPasta/juicypasta.github.io (rotinia/).
+# This copies them to the root of https://rotinia.ottoapp.dev/ with the pages'
+# address changed in canonical links and the like, and nothing else.
+#
+# Every hour, on a push here, or by hand (after a change to the pages:
+# gh workflow run mirror.yml -R JuicyPasta/rotinia-site). A scheduled run that
+# finds the site already made from the same pages and the same script publishes
+# nothing. If the source is not there, a page names a canonical address that
+# is not its own, a page refers to a file the site doesn't have, or the tests
+# fail, nothing is published and the site stays as it was.
+on:
+  schedule:
+    - cron: "41 * * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+  actions: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: JuicyPasta/juicypasta.github.io
+          path: source
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Tests
+        run: |
+          pip install --quiet pytest
+          python -m pytest -q test_mirror.py
+      - name: Copy the pages
+        run: python mirror.py source site
+      - name: Is the site already this?
+        id: same
+        run: |
+          # what the site is made from: the pages, the sitemap they are listed in, and this repository
+          made_from="$(git -C source rev-parse HEAD:rotinia) $(git -C source rev-parse HEAD:sitemap.xml) $(git rev-parse HEAD)"
+          echo "$made_from" > site/made-from.txt
+          live="$(curl -fsS --max-time 20 https://rotinia.ottoapp.dev/made-from.txt || true)"
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "$live" = "$made_from" ]; then
+            echo "The site is already made from these. Nothing to publish."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.same.outputs.skip != 'true'
+        uses: actions/configure-pages@v5
+      - if: steps.same.outputs.skip != 'true'
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+      - if: steps.same.outputs.skip != 'true'
+        id: deploy
+        uses: actions/deploy-pages@v4
+      - name: Keep the schedule alive
+        # GitHub turns a schedule off after 60 days without a commit; enabling the workflow again resets that
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/mirror.yml/enable"
