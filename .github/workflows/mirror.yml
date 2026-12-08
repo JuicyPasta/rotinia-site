@@ -10,6 +10,12 @@ name: mirror
 # nothing. If the source is not there, a page names a canonical address that
 # is not its own, a page refers to a file the site doesn't have, or the tests
 # fail, nothing is published and the site stays as it was.
+#
+# The deploy waits 10 seconds after the upload, and if it fails it is tried
+# once more a minute later: deploy-pages looks the upload up by name, and now
+# and then finds nothing half a second after the upload finished
+# (actions/deploy-pages#451). If the second try fails too, the run fails, and
+# the next hourly run publishes, since the live site is still the old one.
 on:
   schedule:
     - cron: "41 * * * *"
@@ -30,10 +36,12 @@ concurrency:
 jobs:
   mirror:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # under a minute to copy and test, then 10 s, two deploy tries of at most 4 minutes each and
+    # the minute between them: 1 + 4 + 1 + 4 = 10 minutes and a bit at worst, so 15 leaves room
+    timeout-minutes: 15
     environment:
       name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+      url: ${{ steps.deploy.outputs.page_url || steps.deploy2.outputs.page_url }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/checkout@v5
@@ -66,9 +74,25 @@ jobs:
         uses: actions/upload-pages-artifact@v4
         with:
           path: site
+      - name: Let the artifact show up
+        # deploy-pages looks the artifact up by name, and the list can lag the upload: now and then
+        # it is empty half a second after the upload finished (actions/deploy-pages#451)
+        if: steps.same.outputs.skip != 'true'
+        run: sleep 10
       - if: steps.same.outputs.skip != 'true'
         id: deploy
+        continue-on-error: true
         uses: actions/deploy-pages@v4
+        with:
+          timeout: 240000
+      - name: Wait a minute before the second try
+        if: steps.same.outputs.skip != 'true' && steps.deploy.outcome == 'failure'
+        run: sleep 60
+      - if: steps.same.outputs.skip != 'true' && steps.deploy.outcome == 'failure'
+        id: deploy2
+        uses: actions/deploy-pages@v4
+        with:
+          timeout: 240000
       - name: Keep the schedule alive
         # GitHub turns a schedule off after 60 days without a commit; enabling the workflow again resets that
         if: github.event_name == 'schedule'
